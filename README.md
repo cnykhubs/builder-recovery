@@ -42,7 +42,7 @@ Workflow memakai sync paralel (`sync_jobs` default 8), build paralel (`build_job
 
 ## Hasil build dan runner
 
-File recovery yang ditemukan di `out/target/product/<device>` akan diunggah sebagai artifact Actions bernama `recovery-<recovery>-<device>-<run>`, bersama checksum `SHA256SUMS`. Unduh artifact dari halaman run setelah build selesai.
+Artifact Actions bernama `recovery-<recovery>-<device>-<run>` hanya berisi `recovery.img`, `boot.img`, dan file `PBRP*.zip` yang ditemukan di `out/target/product/<device>`. Unduh artifact dari halaman run setelah build selesai.
 
 Runner GitHub-hosted dibersihkan dari beberapa SDK besar sebelum build, tetapi build Android tetap membutuhkan ruang disk dan RAM besar. Jika runner hosted kehabisan resource, pilih `self-hosted` dan siapkan runner **Linux x86_64** yang memiliki label standar `self-hosted`, `Linux`, `X64`, serta ruang disk/RAM yang cukup. Dependency dipasang dengan `apt`, jadi runner perlu akses `sudo`.
 
