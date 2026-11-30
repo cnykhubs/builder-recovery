@@ -1,0 +1,479 @@
+name: Build recovery
+run-name: ${{ inputs.recovery }} · ${{ inputs.device }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      recovery:
+        description: Recovery project to build
+        required: true
+        type: choice
+        default: pbrp
+        options:
+          - twrp
+          - pbrp
+          - orangefox
+      device:
+        description: "Device codename (default example: surya)"
+        required: true
+        type: string
+        default: surya
+      device_vendor:
+        description: "Vendor directory (default example: xiaomi)"
+        required: true
+        type: string
+        default: xiaomi
+      manifest_url:
+        description: Optional custom manifest URL; leave blank for the selected recovery default
+        required: false
+        type: string
+        default: ""
+      manifest_branch:
+        description: Optional manifest branch; when using a custom URL, set this too
+        required: false
+        type: string
+        default: ""
+      lunch_target:
+        description: Optional lunch product; surya PBRP defaults to twrp_surya-eng
+        required: false
+        type: string
+        default: ""
+      build_target:
+        description: Android build target
+        required: true
+        type: choice
+        default: recoveryimage
+        options:
+          - recoveryimage
+          - bootimage
+          - vendorbootimage
+      device_tree_repo:
+        description: "Device tree Git URL (default example: cnykhubs/android_device_xiaomi_surya-pbrp)"
+        required: false
+        type: string
+        default: https://github.com/cnykhubs/android_device_xiaomi_surya-pbrp
+      device_tree_branch:
+        description: Branch for the device tree repository
+        required: false
+        type: string
+        default: android-12.1
+      device_tree_path:
+        description: Optional device tree checkout path; default is device/<vendor>/<device>
+        required: false
+        type: string
+        default: ""
+      vendor_tree_repo:
+        description: Optional proprietary vendor tree Git URL
+        required: false
+        type: string
+        default: ""
+      vendor_tree_branch:
+        description: Branch for the vendor tree repository
+        required: false
+        type: string
+        default: main
+      vendor_tree_path:
+        description: Optional vendor tree checkout path; default is vendor/<vendor>/<device>
+        required: false
+        type: string
+        default: ""
+      kernel_tree_repo:
+        description: Optional kernel tree Git URL
+        required: false
+        type: string
+        default: ""
+      kernel_tree_branch:
+        description: Branch for the kernel tree repository
+        required: false
+        type: string
+        default: main
+      kernel_tree_path:
+        description: Optional kernel checkout path; default is kernel/<vendor>/<device>
+        required: false
+        type: string
+        default: ""
+      local_manifest_repo:
+        description: Optional Git repo containing local manifest XML files at its root
+        required: false
+        type: string
+        default: ""
+      local_manifest_branch:
+        description: Branch for the local manifest repository
+        required: false
+        type: string
+        default: main
+      java_version:
+        description: Java version for the build environment
+        required: true
+        type: choice
+        default: "11"
+        options:
+          - "8"
+          - "11"
+          - "17"
+      build_jobs:
+        description: Maximum parallel build jobs; lower this if the runner runs out of memory
+        required: true
+        type: number
+        default: 4
+      sync_jobs:
+        description: Parallel repo sync jobs
+        required: true
+        type: number
+        default: 8
+      runner:
+        description: GitHub-hosted runner or a configured self-hosted Linux x64 runner
+        required: true
+        type: choice
+        default: github-hosted
+        options:
+          - github-hosted
+          - self-hosted
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ inputs.recovery }} for ${{ inputs.device }}
+    runs-on: ${{ inputs.runner == 'self-hosted' && fromJSON('["self-hosted", "Linux", "X64"]') || 'ubuntu-22.04' }}
+    timeout-minutes: 360
+    env:
+      ANDROID_DIR: ${{ github.workspace }}/android
+
+    steps:
+      - name: Validate inputs and choose defaults
+        id: config
+        shell: bash
+        env:
+          RECOVERY: ${{ inputs.recovery }}
+          DEVICE: ${{ inputs.device }}
+          DEVICE_VENDOR: ${{ inputs.device_vendor }}
+          DEVICE_TREE_REPO_INPUT: ${{ inputs.device_tree_repo }}
+          DEVICE_TREE_BRANCH_INPUT: ${{ inputs.device_tree_branch }}
+          MANIFEST_URL_INPUT: ${{ inputs.manifest_url }}
+          MANIFEST_BRANCH_INPUT: ${{ inputs.manifest_branch }}
+          LUNCH_TARGET_INPUT: ${{ inputs.lunch_target }}
+          BUILD_JOBS: ${{ inputs.build_jobs }}
+          SYNC_JOBS: ${{ inputs.sync_jobs }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$DEVICE" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::Device codename may contain only letters, numbers, dots, underscores, and hyphens."
+            exit 1
+          fi
+          if [[ ! "$DEVICE_VENDOR" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::Vendor name may contain only letters, numbers, dots, underscores, and hyphens."
+            exit 1
+          fi
+          for pair in "build_jobs:$BUILD_JOBS" "sync_jobs:$SYNC_JOBS"; do
+            value="${pair#*:}"
+            if [[ ! "$value" =~ ^[1-9][0-9]*$ ]] || (( 10#$value > 64 )); then
+              echo "::error::${pair%%:*} must be a whole number from 1 to 64."
+              exit 1
+            fi
+          done
+
+          case "$RECOVERY" in
+            twrp)
+              default_manifest_url="https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git"
+              default_manifest_branch="twrp-12.1"
+              lunch_prefix="twrp"
+              ;;
+            pbrp)
+              default_manifest_url="https://github.com/PitchBlackRecoveryProject/manifest_pb.git"
+              default_manifest_branch="android-12.1"
+              lunch_prefix="pb"
+              if [[ "$DEVICE" == "surya" && \
+                    ( "$DEVICE_TREE_REPO_INPUT" == "https://github.com/cnykhubs/android_device_xiaomi_surya-pbrp" || \
+                      "$DEVICE_TREE_REPO_INPUT" == "https://github.com/cnykhubs/android_device_xiaomi_surya-pbrp.git" ) ]]; then
+                case "$DEVICE_TREE_BRANCH_INPUT" in
+                  android-12.1) lunch_prefix="twrp" ;;
+                  android-10.0) lunch_prefix="omni" ;;
+                esac
+              fi
+              ;;
+            orangefox)
+              default_manifest_url="https://gitlab.com/OrangeFox/Manifest.git"
+              default_manifest_branch="fox_12.1"
+              lunch_prefix="twrp"
+              ;;
+            *)
+              echo "::error::Unsupported recovery: $RECOVERY"
+              exit 1
+              ;;
+          esac
+
+          if [[ -n "$MANIFEST_URL_INPUT" && -z "$MANIFEST_BRANCH_INPUT" ]]; then
+            echo "::error::Set manifest_branch when overriding manifest_url."
+            exit 1
+          fi
+          manifest_url="${MANIFEST_URL_INPUT:-$default_manifest_url}"
+          manifest_branch="${MANIFEST_BRANCH_INPUT:-$default_manifest_branch}"
+          lunch_target="${LUNCH_TARGET_INPUT:-${lunch_prefix}_${DEVICE}-eng}"
+
+          if [[ ! "$manifest_url" =~ ^https://[^[:space:]]+$ ]]; then
+            echo "::error::Manifest URL must be an HTTPS Git URL."
+            exit 1
+          fi
+          if [[ ! "$manifest_branch" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::Manifest branch contains unsupported characters."
+            exit 1
+          fi
+          if [[ ! "$lunch_target" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Lunch target may contain only letters, numbers, dots, underscores, and hyphens."
+            exit 1
+          fi
+
+          {
+            printf 'manifest_url=%s\n' "$manifest_url"
+            printf 'manifest_branch=%s\n' "$manifest_branch"
+            printf 'lunch_target=%s\n' "$lunch_target"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Recovery build"
+            echo "- Recovery: **$RECOVERY**"
+            echo "- Device: **$DEVICE** ($DEVICE_VENDOR)"
+            echo "- Manifest: \`$manifest_url\` — branch \`$manifest_branch\`"
+            echo "- Lunch target: \`$lunch_target\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Free disk space on GitHub-hosted runner
+        if: inputs.runner == 'github-hosted'
+        shell: bash
+        run: |
+          sudo rm -rf /usr/local/lib/android/sdk /usr/share/dotnet /opt/ghc \
+            /usr/local/share/boost /usr/local/share/powershell
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java_version }}
+
+      - name: Install build dependencies and repo tool
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            git git-lfs gnupg gperf lib32ncurses5-dev lib32readline-dev \
+            lib32z1-dev libncurses5-dev libssl-dev libxml2 libxml2-utils \
+            lz4 lzop python3 python-is-python3 rsync squashfs-tools xsltproc \
+            zip zlib1g-dev
+          git lfs install
+          mkdir -p "$HOME/.cache/ccache"
+          install -d "$HOME/.local/bin"
+          curl --retry 5 --retry-delay 2 -fsSL \
+            https://storage.googleapis.com/git-repo-downloads/repo \
+            -o "$HOME/.local/bin/repo"
+          chmod +x "$HOME/.local/bin/repo"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/repo" version
+
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: recovery-ccache-${{ runner.os }}-${{ inputs.recovery }}-${{ inputs.device }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            recovery-ccache-${{ runner.os }}-${{ inputs.recovery }}-${{ inputs.device }}-
+
+      - name: Initialize and sync Android source
+        shell: bash
+        env:
+          MANIFEST_URL: ${{ steps.config.outputs.manifest_url }}
+          MANIFEST_BRANCH: ${{ steps.config.outputs.manifest_branch }}
+          LOCAL_MANIFEST_REPO: ${{ inputs.local_manifest_repo }}
+          LOCAL_MANIFEST_BRANCH: ${{ inputs.local_manifest_branch }}
+          SYNC_JOBS: ${{ inputs.sync_jobs }}
+        run: |
+          set -euo pipefail
+          if [[ "$ANDROID_DIR" != "$GITHUB_WORKSPACE/android" ]]; then
+            echo "::error::Refusing to clean an unexpected Android source path: $ANDROID_DIR"
+            exit 1
+          fi
+          rm -rf -- "$ANDROID_DIR"
+          mkdir -p "$ANDROID_DIR"
+          cd "$ANDROID_DIR"
+          repo init --depth=1 -u "$MANIFEST_URL" -b "$MANIFEST_BRANCH"
+
+          if [[ -n "$LOCAL_MANIFEST_REPO" ]]; then
+            if [[ ! "$LOCAL_MANIFEST_REPO" =~ ^https://[^[:space:]]+$ ]]; then
+              echo "::error::Local manifest URL must be an HTTPS Git URL."
+              exit 1
+            fi
+            if [[ ! "$LOCAL_MANIFEST_BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "::error::Local manifest branch contains unsupported characters."
+              exit 1
+            fi
+            mkdir -p .repo/local_manifests
+            manifest_checkout="$(mktemp -d .repo/local_manifests/.checkout.XXXXXX)"
+            git clone --depth=1 --single-branch --branch "$LOCAL_MANIFEST_BRANCH" \
+              "$LOCAL_MANIFEST_REPO" "$manifest_checkout"
+            mapfile -d '' manifest_files < <(find "$manifest_checkout" -maxdepth 1 -type f -name '*.xml' -print0)
+            if (( ${#manifest_files[@]} == 0 )); then
+              echo "::error::The local manifest repository must contain one or more XML files at its root."
+              exit 1
+            fi
+            for manifest_file in "${manifest_files[@]}"; do
+              target_manifest=".repo/local_manifests/$(basename "$manifest_file")"
+              if [[ -e "$target_manifest" ]]; then
+                echo "::error::Local manifest already exists: $target_manifest"
+                exit 1
+              fi
+              cp -- "$manifest_file" "$target_manifest"
+            done
+            rm -rf "$manifest_checkout"
+          fi
+
+          repo sync -c --no-tags -j"$SYNC_JOBS"
+
+      - name: Add device, vendor, and kernel trees
+        shell: bash
+        env:
+          DEVICE: ${{ inputs.device }}
+          DEVICE_VENDOR: ${{ inputs.device_vendor }}
+          DEVICE_TREE_REPO: ${{ inputs.device_tree_repo }}
+          DEVICE_TREE_BRANCH: ${{ inputs.device_tree_branch }}
+          DEVICE_TREE_PATH: ${{ inputs.device_tree_path }}
+          VENDOR_TREE_REPO: ${{ inputs.vendor_tree_repo }}
+          VENDOR_TREE_BRANCH: ${{ inputs.vendor_tree_branch }}
+          VENDOR_TREE_PATH: ${{ inputs.vendor_tree_path }}
+          KERNEL_TREE_REPO: ${{ inputs.kernel_tree_repo }}
+          KERNEL_TREE_BRANCH: ${{ inputs.kernel_tree_branch }}
+          KERNEL_TREE_PATH: ${{ inputs.kernel_tree_path }}
+        run: |
+          set -euo pipefail
+          cd "$ANDROID_DIR"
+
+          clone_tree() {
+            local tree_name="$1"
+            local repo_url="$2"
+            local branch="$3"
+            local default_path="$4"
+            local path_override="$5"
+
+            if [[ -z "$repo_url" ]]; then
+              echo "No separate $tree_name repository supplied; assuming it is included by the manifest."
+              return 0
+            fi
+            if [[ ! "$repo_url" =~ ^https://[^[:space:]]+$ ]]; then
+              echo "::error::$tree_name URL must be an HTTPS Git URL."
+              return 1
+            fi
+            if [[ ! "$branch" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "::error::$tree_name branch contains unsupported characters."
+              return 1
+            fi
+
+            local checkout_path="${path_override:-$default_path}"
+            if [[ ! "$checkout_path" =~ ^[A-Za-z0-9._+-]+(/[A-Za-z0-9._+-]+)*$ ]] || \
+               [[ "/$checkout_path/" == *"/../"* ]] || \
+               [[ "/$checkout_path/" == *"/./"* ]]; then
+              echo "::error::Invalid relative checkout path for $tree_name: $checkout_path"
+              return 1
+            fi
+            if [[ -e "$checkout_path" ]]; then
+              echo "::error::$checkout_path already exists. Remove the duplicate tree input or provide it through a local manifest, not both."
+              return 1
+            fi
+
+            mkdir -p "$(dirname "$checkout_path")"
+            git clone --depth=1 --single-branch --branch "$branch" \
+              -- "$repo_url" "$checkout_path"
+          }
+
+          clone_tree "device tree" "$DEVICE_TREE_REPO" "$DEVICE_TREE_BRANCH" \
+            "device/$DEVICE_VENDOR/$DEVICE" "$DEVICE_TREE_PATH"
+          clone_tree "vendor tree" "$VENDOR_TREE_REPO" "$VENDOR_TREE_BRANCH" \
+            "vendor/$DEVICE_VENDOR/$DEVICE" "$VENDOR_TREE_PATH"
+          clone_tree "kernel tree" "$KERNEL_TREE_REPO" "$KERNEL_TREE_BRANCH" \
+            "kernel/$DEVICE_VENDOR/$DEVICE" "$KERNEL_TREE_PATH"
+
+      - name: Build recovery
+        shell: bash
+        env:
+          RECOVERY: ${{ inputs.recovery }}
+          DEVICE: ${{ inputs.device }}
+          LUNCH_TARGET: ${{ steps.config.outputs.lunch_target }}
+          BUILD_TARGET: ${{ inputs.build_target }}
+          BUILD_JOBS: ${{ inputs.build_jobs }}
+        run: |
+          set -eo pipefail
+          cd "$ANDROID_DIR"
+          export ALLOW_MISSING_DEPENDENCIES=true
+          export USE_CCACHE=1
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          mkdir -p "$CCACHE_DIR"
+          ccache -M 10G
+          ccache -z
+          trap 'ccache -s || true' EXIT
+
+          if [[ "$RECOVERY" == "orangefox" ]]; then
+            export FOX_BUILD_DEVICE="$DEVICE"
+            export FOX_BUILD_TYPE=Unofficial
+          fi
+
+          source build/envsetup.sh
+          lunch "$LUNCH_TARGET"
+          make -j"$BUILD_JOBS" "$BUILD_TARGET"
+
+      - name: Save compiler cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ccache
+          key: recovery-ccache-${{ runner.os }}-${{ inputs.recovery }}-${{ inputs.device }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Collect recovery artifacts
+        shell: bash
+        env:
+          DEVICE: ${{ inputs.device }}
+        run: |
+          set -euo pipefail
+          output_dir="$ANDROID_DIR/out/target/product/$DEVICE"
+          artifact_dir="$GITHUB_WORKSPACE/recovery-artifacts"
+          if [[ ! -d "$output_dir" ]]; then
+            echo "::error::Build output directory not found: $output_dir"
+            exit 1
+          fi
+
+          rm -rf -- "$artifact_dir"
+          mkdir -p "$artifact_dir"
+          mapfile -d '' built_files < <(find "$output_dir" -maxdepth 1 -type f \
+            \( -iname '*recovery*.img' -o -iname '*twrp*.img' -o -iname '*pbrp*.img' \
+            -o -iname '*orangefox*.img' -o -name 'boot.img' -o -name 'vendor_boot.img' \
+            -o -iname '*.zip' -o -iname '*.tar' -o -iname '*.md5sum' \) -print0)
+          if (( ${#built_files[@]} == 0 )); then
+            echo "::error::No recovery image/package found in $output_dir. Check the selected build target and device tree."
+            exit 1
+          fi
+
+          for built_file in "${built_files[@]}"; do
+            cp -- "$built_file" "$artifact_dir/"
+          done
+          (
+            cd "$artifact_dir"
+            sha256sum ./* > SHA256SUMS
+          )
+
+          {
+            echo "## Built files"
+            for built_file in "$artifact_dir"/*; do
+              [[ -f "$built_file" ]] || continue
+              printf -- '- `%s` (%s)\n' "$(basename "$built_file")" "$(du -h "$built_file" | cut -f1)"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload recovery artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: recovery-${{ inputs.recovery }}-${{ inputs.device }}-${{ github.run_number }}
+          path: recovery-artifacts/
+          if-no-files-found: error
+          compression-level: 0
