@@ -446,21 +446,15 @@ jobs:
           rm -rf -- "$artifact_dir"
           mkdir -p "$artifact_dir"
           mapfile -d '' built_files < <(find "$output_dir" -maxdepth 1 -type f \
-            \( -iname '*recovery*.img' -o -iname '*twrp*.img' -o -iname '*pbrp*.img' \
-            -o -iname '*orangefox*.img' -o -name 'boot.img' -o -name 'vendor_boot.img' \
-            -o -iname '*.zip' -o -iname '*.tar' -o -iname '*.md5sum' \) -print0)
+            \( -name 'recovery.img' -o -name 'boot.img' -o -iname 'pbrp*.zip' \) -print0)
           if (( ${#built_files[@]} == 0 )); then
-            echo "::error::No recovery image/package found in $output_dir. Check the selected build target and device tree."
+            echo "::error::No recovery.img, boot.img, or PBRP*.zip found in $output_dir. Check the selected build target and device tree."
             exit 1
           fi
 
           for built_file in "${built_files[@]}"; do
             cp -- "$built_file" "$artifact_dir/"
           done
-          (
-            cd "$artifact_dir"
-            sha256sum ./* > SHA256SUMS
-          )
 
           {
             echo "## Built files"
